@@ -305,10 +305,17 @@ describe('Gemini Client (client.ts)', () => {
     } as unknown as MessageBus;
     (mockConfig as unknown as { config: Config; promptId: string }).config =
       mockConfig;
-    (mockConfig as unknown as { config: Config; promptId: string }).promptId =
-      'test-prompt-id';
+    (mockConfig as unknown as { promptId: string }).promptId = 'test-prompt-id';
+    (
+      mockConfig as unknown as { injectionService: InjectionService }
+    ).injectionService = {
+      injectBeforeSend: vi.fn((parts) => parts),
+      setTimeoutNudge: vi.fn(),
+      clearTimeoutNudge: vi.fn(),
+    } as unknown as InjectionService;
 
     client = new GeminiClient(mockConfig as unknown as AgentLoopContext);
+
     await client.initialize();
     vi.mocked(mockConfig.getGeminiClient).mockReturnValue(client);
     (mockConfig as unknown as { geminiClient: GeminiClient }).geminiClient =
@@ -715,6 +722,30 @@ describe('Gemini Client (client.ts)', () => {
   });
 
   describe('sendMessageStream', () => {
+    it('injects timeout nudge from InjectionService', async () => {
+      const nudgeParts = [{ text: 'nudge' }];
+      vi.mocked(mockConfig.injectionService.injectBeforeSend).mockReturnValue([
+        ...nudgeParts,
+        { text: 'user' },
+      ] as unknown as Part[]);
+
+      // Mock turn.run to return an empty async generator
+      mockTurnRunFn.mockReturnValue((async function* () {})());
+
+      const stream = client.sendMessageStream(
+        'user',
+        new AbortController().signal,
+        'prompt-id',
+      );
+      await fromAsync(stream);
+
+      expect(mockConfig.injectionService.injectBeforeSend).toHaveBeenCalled();
+      // The turn should be run with the injected parts
+      expect(mockTurnRunFn).toHaveBeenCalled();
+      const calls = mockTurnRunFn.mock.calls;
+      expect(calls[0][1]).toEqual([{ text: 'nudge' }, { text: 'user' }]);
+    });
+
     it('calls AgentHistoryProvider.manageHistory when history truncation is enabled', async () => {
       // Arrange
       mockConfig.getContextManagementConfig = vi

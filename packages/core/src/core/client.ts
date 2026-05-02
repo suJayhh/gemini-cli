@@ -893,6 +893,9 @@ export class GeminiClient {
       this.currentSequenceModel = null;
     }
 
+    const boundedTurns = Math.min(turns, MAX_TURNS);
+    request = this.config.injectionService.injectBeforeSend(request);
+
     if (hooksEnabled && messageBus) {
       const hookResult = await this.fireBeforeAgentHookSafe(request, prompt_id);
       if (hookResult) {
@@ -923,7 +926,6 @@ export class GeminiClient {
       }
     }
 
-    const boundedTurns = Math.min(turns, MAX_TURNS);
     let turn = new Turn(this.getChat(), prompt_id);
     let continuationHandled = false;
 
