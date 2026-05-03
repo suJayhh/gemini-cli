@@ -4083,3 +4083,38 @@ describe('ADKSettings', () => {
     expect(config.getAgentSessionNoninteractiveEnabled()).toBe(true);
   });
 });
+
+describe('Config - Thinking Timeout', () => {
+  const baseParams: ConfigParameters = {
+    sessionId: 'test',
+    targetDir: '.',
+    debugMode: false,
+    model: 'test-model',
+    cwd: '.',
+  };
+
+  it('should default thinkingTimeoutMs to undefined', () => {
+    const config = new Config(baseParams);
+    expect(config.getThinkingTimeoutMs()).toBeUndefined();
+  });
+
+  it('should clamp thinkingTimeout to minimum 30 seconds', () => {
+    const config = new Config({ ...baseParams, thinkingTimeout: 10 });
+    expect(config.getThinkingTimeoutMs()).toBe(30000);
+  });
+
+  it('should convert thinkingTimeout from seconds to ms', () => {
+    const config = new Config({ ...baseParams, thinkingTimeout: 45 });
+    expect(config.getThinkingTimeoutMs()).toBe(45000);
+  });
+
+  it('should floor fractional thinkingTimeout values', () => {
+    const config = new Config({ ...baseParams, thinkingTimeout: 45.9 });
+    expect(config.getThinkingTimeoutMs()).toBe(45000);
+  });
+
+  it('should disable thinkingTimeout if set to 0', () => {
+    const config = new Config({ ...baseParams, thinkingTimeout: 0 });
+    expect(config.getThinkingTimeoutMs()).toBeUndefined();
+  });
+});

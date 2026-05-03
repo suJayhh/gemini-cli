@@ -47,6 +47,7 @@ import { ChatCompressionService } from '../context/chatCompressionService.js';
 import { AgentHistoryProvider } from '../context/agentHistoryProvider.js';
 import type { ContextManager } from '../context/contextManager.js';
 import { ideContextStore } from '../ide/ideContext.js';
+import { ThinkingTimer } from './thinkingTimer.js';
 import { logNextSpeakerCheck } from '../telemetry/loggers.js';
 import type {
   DefaultHookOutput,
@@ -107,6 +108,7 @@ export class GeminiClient {
    * being forced and did it fail?
    */
   private hasFailedCompressionAttempt = false;
+  private readonly thinkingTimer: ThinkingTimer;
 
   constructor(private readonly context: AgentLoopContext) {
     this.loopDetector = new LoopDetectionService(this.config);
@@ -117,6 +119,7 @@ export class GeminiClient {
     );
     this.toolOutputMaskingService = new ToolOutputMaskingService();
     this.lastPromptId = this.config.getSessionId();
+    this.thinkingTimer = new ThinkingTimer(this.config.getThinkingTimeoutMs());
 
     coreEvents.on(CoreEvent.ModelChanged, this.handleModelChanged);
     coreEvents.on(CoreEvent.MemoryChanged, this.handleMemoryChanged);
@@ -929,14 +932,75 @@ export class GeminiClient {
     let turn = new Turn(this.getChat(), prompt_id);
     let continuationHandled = false;
 
+    const internalController = new AbortController();
+    if (signal.aborted) {
+      internalController.abort(signal.reason);
+    }
+    const onUserAbort = () => internalController.abort(signal.reason);
+    signal.addEventListener('abort', onUserAbort);
+
+    const timeoutReason = new Error('ThinkingTimeout');
+    const startTimer = () => {
+      this.thinkingTimer.start(() => internalController.abort(timeoutReason));
+    };
+
     try {
-      turn = yield* this.processTurn(
+      startTimer();
+      const resultStream = this.processTurn(
         request,
-        signal,
+        internalController.signal,
         prompt_id,
         boundedTurns,
         displayContent,
       );
+
+      let result = await resultStream.next();
+      while (!result.done) {
+        const event = result.value;
+        if (event.type === GeminiEventType.ToolCallRequest) {
+          startTimer();
+        }
+
+        if (
+          event.type === GeminiEventType.UserCancelled &&
+          internalController.signal.reason === timeoutReason
+        ) {
+          const partialText = turn.getResponseText();
+          if (partialText) {
+            this.getChat().addHistory({
+              role: 'model',
+              parts: [{ text: partialText }],
+            });
+          }
+
+          this.config.injectionService.setTimeoutNudge([
+            {
+              text: 'Cease thinking and attempt to finish your task. If you are unable to, then summarize your findings.',
+            },
+          ]);
+
+          continuationHandled = true;
+          turn = yield* this.sendMessageStream(
+            [],
+            signal,
+            prompt_id,
+            boundedTurns - 1,
+            displayContent,
+          );
+          break;
+        }
+
+        yield event;
+        result = await resultStream.next();
+      }
+
+      if (!continuationHandled && result.done) {
+        turn = result.value;
+      }
+
+      if (continuationHandled) {
+        return turn;
+      }
 
       // Fire AfterAgent hook if we have a turn and no pending tools
       if (hooksEnabled && messageBus) {
@@ -1008,6 +1072,9 @@ export class GeminiClient {
       }
       throw error;
     } finally {
+      this.thinkingTimer.stop();
+      signal.removeEventListener('abort', onUserAbort);
+
       if (!continuationHandled) {
         const hookState = this.hookStateMap.get(prompt_id);
         if (hookState) {

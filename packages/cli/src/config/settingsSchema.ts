@@ -1099,8 +1099,20 @@ const SETTINGS_SCHEMA = {
         category: 'Model',
         requiresRestart: true,
         default: false,
-        description:
-          'Disable automatic detection and prevention of infinite loops.',
+        description: 'Disable automatic detection of loops in tool calls.',
+        showInDialog: true,
+      },
+      thinkingTimeout: {
+        type: 'number',
+        label: 'Thinking Timeout',
+        category: 'Model',
+        requiresRestart: false,
+        default: 0,
+        description: oneLine`
+          Maximum full integer seconds the model may think without taking action.
+          When exceeded, the stream is interrupted and a nudge is injected to prompt the model to wrap up.
+          Resets on tool calls. Minimum value is 30 seconds. Set to 0 to disable the timeout.
+        `,
         showInDialog: true,
       },
       skipNextSpeakerCheck: {

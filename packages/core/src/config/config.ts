@@ -648,6 +648,11 @@ export interface ConfigParameters {
   allowedEnvironmentVariables?: string[];
   blockedEnvironmentVariables?: string[];
   enableEnvironmentVariableRedaction?: boolean;
+  /**
+   * Maximum seconds the model may think without taking action.
+   * Resets on tool calls. Minimum value is 30 seconds. Set to 0 to disable.
+   */
+  thinkingTimeout?: number;
   noBrowser?: boolean;
   summarizeToolOutput?: Record<string, SummarizeToolOutputSettings>;
   folderTrust?: boolean;
@@ -973,6 +978,7 @@ export class Config implements McpContext, AgentLoopContext {
   private latestApiRequest: GenerateContentParameters | undefined;
   private lastModeSwitchTime: number = performance.now();
   readonly injectionService: InjectionService;
+  private readonly thinkingTimeoutMs: number | undefined;
   private approvedPlanPath: string | undefined;
 
   constructor(params: ConfigParameters) {
@@ -1126,6 +1132,14 @@ export class Config implements McpContext, AgentLoopContext {
     this.adminSkillsEnabled = params.adminSkillsEnabled ?? true;
     this.modelAvailabilityService = new ModelAvailabilityService();
     this.dynamicModelConfiguration = params.dynamicModelConfiguration ?? false;
+
+    if (params.thinkingTimeout !== undefined && params.thinkingTimeout > 0) {
+      // Enforce integer seconds and a minimum of 30 seconds for safety
+      const seconds = Math.max(30, Math.floor(params.thinkingTimeout));
+      this.thinkingTimeoutMs = seconds * 1000;
+    } else {
+      this.thinkingTimeoutMs = undefined; // 0 or omitted means disabled
+    }
 
     // HACK: The settings loading logic doesn't currently merge the default
     // generation config with the user's settings. This means if a user provides
@@ -1841,6 +1855,10 @@ export class Config implements McpContext, AgentLoopContext {
 
   getLatestApiRequest(): GenerateContentParameters | undefined {
     return this.latestApiRequest;
+  }
+
+  getThinkingTimeoutMs(): number | undefined {
+    return this.thinkingTimeoutMs;
   }
 
   setLatestApiRequest(req: GenerateContentParameters): void {
