@@ -138,53 +138,16 @@ describe('InjectionService', () => {
   });
 
   describe('injectBeforeSend', () => {
-    it('injects timeout nudge when queued', () => {
+    it('normalizes string input to Part array', () => {
       const service = new InjectionService(() => true);
-      const nudgeParts = [{ text: 'nudge' }];
-      service.setTimeoutNudge(nudgeParts);
-
-      const result = service.injectBeforeSend([{ text: 'user' }]);
-      expect(result).toEqual([{ text: 'nudge' }, { text: 'user' }]);
+      const result = service.injectBeforeSend('string');
+      expect(result).toEqual([{ text: 'string' }]);
     });
 
-    it('clears timeout nudge after injection', () => {
+    it('normalizes mixed string and Part input', () => {
       const service = new InjectionService(() => true);
-      service.setTimeoutNudge([{ text: 'nudge' }]);
-
-      service.injectBeforeSend([{ text: 'user' }]);
-      const result2 = service.injectBeforeSend([{ text: 'user 2' }]);
-      expect(result2).toEqual([{ text: 'user 2' }]);
-    });
-
-    it('clears timeout nudge manually', () => {
-      const service = new InjectionService(() => true);
-      service.setTimeoutNudge([{ text: 'nudge' }]);
-      service.clearTimeoutNudge();
-
-      const result = service.injectBeforeSend([{ text: 'user' }]);
-      expect(result).toEqual([{ text: 'user' }]);
-    });
-
-    it('throws error when setting non-text nudge parts', () => {
-      const service = new InjectionService(() => true);
-      const invalidParts = [
-        { functionCall: { name: 'test', args: {} } },
-      ] as unknown as Part[];
-
-      expect(() => service.setTimeoutNudge(invalidParts)).toThrow(
-        'Timeout nudge parts must be text-only',
-      );
-    });
-
-    it('throws error when setting text parts with extra keys', () => {
-      const service = new InjectionService(() => true);
-      const invalidParts = [
-        { text: 'nudge', extra: 'key' },
-      ] as unknown as Part[];
-
-      expect(() => service.setTimeoutNudge(invalidParts)).toThrow(
-        'Timeout nudge parts must be text-only',
-      );
+      const result = service.injectBeforeSend(['string', { text: 'part' }]);
+      expect(result).toEqual([{ text: 'string' }, { text: 'part' }]);
     });
   });
 });

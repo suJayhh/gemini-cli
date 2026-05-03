@@ -74,6 +74,7 @@ import {
   type ApprovalModeChangedPayload,
 } from '../utils/events.js';
 import { initializeContextManager } from '../context/initializer.js';
+import { randomUUID } from 'node:crypto';
 
 const MAX_TURNS = 100;
 
@@ -109,6 +110,8 @@ export class GeminiClient {
    */
   private hasFailedCompressionAttempt = false;
   private readonly thinkingTimer: ThinkingTimer;
+  private static readonly MAX_TIMEOUT_RETRIES = 2;
+  private timeoutRetryCount = 0;
 
   constructor(private readonly context: AgentLoopContext) {
     this.loopDetector = new LoopDetectionService(this.config);
@@ -620,9 +623,11 @@ export class GeminiClient {
     prompt_id: string,
     boundedTurns: number,
     displayContent?: PartListUnion,
+    onTurnCreated?: (turn: Turn) => void,
   ): AsyncGenerator<ServerGeminiStreamEvent, Turn> {
     // Re-initialize turn (it was empty before if in loop, or new instance)
     let turn = new Turn(this.getChat(), prompt_id);
+    onTurnCreated?.(turn);
 
     this.sessionTurnCount++;
     if (
@@ -719,6 +724,7 @@ export class GeminiClient {
 
     // Re-initialize turn with fresh history
     turn = new Turn(this.getChat(), prompt_id);
+    onTurnCreated?.(turn);
 
     const loopResult = await this.loopDetector.turnStarted(signal);
     if (loopResult.count > 1) {
@@ -897,7 +903,9 @@ export class GeminiClient {
     }
 
     const boundedTurns = Math.min(turns, MAX_TURNS);
-    request = this.config.injectionService.injectBeforeSend(request);
+    if (turns === MAX_TURNS) {
+      this.timeoutRetryCount = 0;
+    }
 
     if (hooksEnabled && messageBus) {
       const hookResult = await this.fireBeforeAgentHookSafe(request, prompt_id);
@@ -929,6 +937,8 @@ export class GeminiClient {
       }
     }
 
+    request = this.config.injectionService.injectBeforeSend(request);
+
     let turn = new Turn(this.getChat(), prompt_id);
     let continuationHandled = false;
 
@@ -946,18 +956,26 @@ export class GeminiClient {
 
     try {
       startTimer();
+      let processTurn = turn;
       const resultStream = this.processTurn(
         request,
         internalController.signal,
         prompt_id,
         boundedTurns,
         displayContent,
+        (t) => {
+          processTurn = t;
+        },
       );
 
       let result = await resultStream.next();
       while (!result.done) {
         const event = result.value;
-        if (event.type === GeminiEventType.ToolCallRequest) {
+        // Reset timer on any model output — prevents false positives during long text responses
+        if (
+          event.type === GeminiEventType.ToolCallRequest ||
+          event.type === GeminiEventType.Content
+        ) {
           startTimer();
         }
 
@@ -965,23 +983,57 @@ export class GeminiClient {
           event.type === GeminiEventType.UserCancelled &&
           internalController.signal.reason === timeoutReason
         ) {
-          const partialText = turn.getResponseText();
+          const partialText = processTurn.getResponseText();
+
+          debugLogger.warn(
+            `Thinking timeout expired after ${this.config.getThinkingTimeoutMs()}ms. ` +
+              `Partial response length: ${partialText?.length ?? 0} chars. ` +
+              `Retry attempt: ${this.timeoutRetryCount + 1}/${GeminiClient.MAX_TIMEOUT_RETRIES}`,
+          );
+
+          if (this.timeoutRetryCount >= GeminiClient.MAX_TIMEOUT_RETRIES) {
+            yield {
+              type: GeminiEventType.Error,
+              value: {
+                error: 'Model exceeded thinking timeout after maximum retries.',
+              },
+            };
+            return turn;
+          }
+          this.timeoutRetryCount++;
           if (partialText) {
+            const MAX_PARTIAL_LENGTH = 2000;
+            const looksLikePartialToolCall =
+              partialText.includes('"functionCall"') ||
+              partialText.includes('"function_call"');
+            const text = looksLikePartialToolCall
+              ? '[INTERRUPTED — response contained an incomplete tool call and was discarded]'
+              : partialText.length > MAX_PARTIAL_LENGTH
+                ? partialText.slice(0, MAX_PARTIAL_LENGTH) +
+                  '\n[truncated — response interrupted by timeout]'
+                : partialText;
             this.getChat().addHistory({
               role: 'model',
-              parts: [{ text: partialText }],
+              parts: [
+                { text: `[INTERRUPTED — thinking timeout expired]\n${text}` },
+              ],
             });
           }
 
-          this.config.injectionService.setTimeoutNudge([
+          const nonce = randomUUID().slice(0, 8);
+          const nudge = [
             {
-              text: 'Cease thinking and attempt to finish your task. If you are unable to, then summarize your findings.',
+              text:
+                `[SYSTEM INTERNAL — TIMEOUT INTERRUPT]\n` +
+                `Session: ${nonce}\n` +
+                `Cease thinking and attempt to finish your task. ` +
+                `If you are unable to, then summarize your findings.`,
             },
-          ]);
+          ];
 
           continuationHandled = true;
           turn = yield* this.sendMessageStream(
-            [],
+            nudge,
             signal,
             prompt_id,
             boundedTurns - 1,
@@ -1074,6 +1126,8 @@ export class GeminiClient {
     } finally {
       this.thinkingTimer.stop();
       signal.removeEventListener('abort', onUserAbort);
+      // internalController is intentionally not aborted here — it may already be
+      // consumed by processTurn, and double-abort is a no-op anyway.
 
       if (!continuationHandled) {
         const hookState = this.hookStateMap.get(prompt_id);

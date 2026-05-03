@@ -13,10 +13,7 @@
 import { debugLogger } from '../utils/debugLogger.js';
 import type { Part, PartListUnion } from '@google/genai';
 
-export type InjectionSource =
-  | 'user_steering'
-  | 'background_completion'
-  | 'timeout_nudge';
+export type InjectionSource = 'user_steering' | 'background_completion';
 
 /**
  * Typed listener that receives both the injection text and its source.
@@ -37,7 +34,6 @@ export class InjectionService {
     timestamp: number;
   }> = [];
   private readonly injectionListeners: Set<InjectionListener> = new Set();
-  private timeoutNudge?: { parts: Part[]; source: InjectionSource };
 
   constructor(private readonly isEnabled: () => boolean) {}
 
@@ -65,35 +61,13 @@ export class InjectionService {
   }
 
   /**
-   * Queue a timeout nudge to be injected on the next send.
-   * Called by ThinkingTimer when budget expires.
-   *
-   * Nudges are internal system text and must be text-only to prevent forgery.
-   */
-  setTimeoutNudge(parts: Part[]): void {
-    for (const p of parts) {
-      if (!('text' in p) || Object.keys(p).length !== 1) {
-        throw new Error('Timeout nudge parts must be text-only');
-      }
-    }
-    this.timeoutNudge = { parts, source: 'timeout_nudge' };
-  }
-
-  clearTimeoutNudge(): void {
-    this.timeoutNudge = undefined;
-  }
-
-  /**
-   * Normalizes the request and prepends any pending timeout nudges.
+   * Normalizes the request to a Part array.
    */
   injectBeforeSend(request: PartListUnion): Part[] {
     const parts = (Array.isArray(request) ? request : [request]).map((p) =>
       typeof p === 'string' ? { text: p } : p,
     );
-    const nudge = this.timeoutNudge?.parts;
-    if (!nudge) return parts;
-    this.timeoutNudge = undefined;
-    return [...nudge, ...parts];
+    return parts;
   }
 
   /**

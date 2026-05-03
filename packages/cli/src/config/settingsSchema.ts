@@ -126,6 +126,18 @@ export interface SettingDefinition {
    */
   unit?: string;
   /**
+   * Optional minimum value for number settings.
+   */
+  min?: number;
+  /**
+   * Optional maximum value for number settings.
+   */
+  max?: number;
+  /**
+   * Optional step value for number settings.
+   */
+  step?: number;
+  /**
    * Optional reference identifier for generators that emit a `$ref`.
    */
   ref?: string;
@@ -1108,10 +1120,14 @@ const SETTINGS_SCHEMA = {
         category: 'Model',
         requiresRestart: false,
         default: 0,
+        min: 0,
+        max: 600,
+        step: 1,
         description: oneLine`
-          Maximum full integer seconds the model may think without taking action.
-          When exceeded, the stream is interrupted and a nudge is injected to prompt the model to wrap up.
-          Resets on tool calls. Minimum value is 30 seconds. Set to 0 to disable the timeout.
+          Maximum seconds the model may think without producing output.
+          When exceeded, the stream is interrupted and a nudge is injected.
+          Resets on any model output. Set to 0 to disable.
+          Values 1–29 are clamped to 30.
         `,
         showInDialog: true,
       },

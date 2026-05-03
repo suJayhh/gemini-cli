@@ -13,6 +13,11 @@ export class ThinkingTimer {
   private readonly ms: number | undefined;
 
   constructor(ms: number | undefined) {
+    if (ms !== undefined && (!Number.isFinite(ms) || ms <= 0)) {
+      throw new Error(
+        `ThinkingTimer: ms must be a positive finite number or undefined, got ${ms}`,
+      );
+    }
     this.ms = ms;
   }
 
@@ -20,7 +25,7 @@ export class ThinkingTimer {
    * Starts the timer. If it expires, the onTimeout callback is called.
    */
   start(onTimeout: () => void): void {
-    if (!this.ms) return;
+    if (this.ms === undefined) return;
     this.clear();
     this.timer = setTimeout(() => {
       onTimeout();

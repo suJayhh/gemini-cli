@@ -58,4 +58,12 @@ describe('ThinkingTimer', () => {
     vi.advanceTimersByTime(10000);
     expect(callback).not.toHaveBeenCalled();
   });
+
+  it('throws on invalid constructor values', () => {
+    expect(() => new ThinkingTimer(0)).toThrow();
+    expect(() => new ThinkingTimer(-1)).toThrow();
+    expect(() => new ThinkingTimer(NaN)).toThrow();
+    expect(() => new ThinkingTimer(Infinity)).toThrow();
+    expect(() => new ThinkingTimer(-Infinity)).toThrow();
+  });
 });

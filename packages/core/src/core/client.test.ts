@@ -314,8 +314,6 @@ describe('Gemini Client (client.ts)', () => {
     (mockConfig as unknown as { injectionService: unknown }).injectionService =
       {
         injectBeforeSend: vi.fn((parts) => parts),
-        setTimeoutNudge: vi.fn(),
-        clearTimeoutNudge: vi.fn(),
       };
 
     client = new GeminiClient(mockConfig as unknown as AgentLoopContext);
@@ -726,14 +724,11 @@ describe('Gemini Client (client.ts)', () => {
   });
 
   describe('sendMessageStream', () => {
-    it('injects timeout nudge from InjectionService', async () => {
-      const nudgeParts = [{ text: 'nudge' }];
+    it('normalizes request through injectBeforeSend', async () => {
       vi.mocked(mockConfig.injectionService.injectBeforeSend).mockReturnValue([
-        ...nudgeParts,
-        { text: 'user' },
+        { text: 'normalized' },
       ] as unknown as Part[]);
 
-      // Mock turn.run to return an empty async generator
       mockTurnRunFn.mockReturnValue((async function* () {})());
 
       const stream = client.sendMessageStream(
@@ -744,28 +739,20 @@ describe('Gemini Client (client.ts)', () => {
       await fromAsync(stream);
 
       expect(mockConfig.injectionService.injectBeforeSend).toHaveBeenCalled();
-      // The turn should be run with the injected parts
       expect(mockTurnRunFn).toHaveBeenCalled();
       const calls = mockTurnRunFn.mock.calls;
-      expect(calls[0][1]).toEqual([{ text: 'nudge' }, { text: 'user' }]);
+      expect(calls[0][1]).toEqual([{ text: 'normalized' }]);
     });
 
     it('retries with nudge when thinking timeout expires', async () => {
       vi.useFakeTimers();
       mockConfig.getThinkingTimeoutMs = vi.fn().mockReturnValue(30000);
 
-      // Re-create client with the timeout enabled
       client = new GeminiClient(mockConfig as unknown as AgentLoopContext);
       await client.initialize();
 
-      const nudgeText =
-        'Cease thinking and attempt to finish your task. If you are unable to, then summarize your findings.';
-
-      // First turn: will be timed out
       const firstTurnRun = (async function* () {
         yield { type: GeminiEventType.Content, value: 'Thought chunk 1' };
-        // We never finish, and we don't yield UserCancelled ourselves
-        // Turn.run normally yields UserCancelled if signal.aborted is true
         while (true) {
           await new Promise((resolve) => setTimeout(resolve, 1000));
           if (vi.mocked(mockTurnRunFn).mock.calls[0][2].aborted) {
@@ -779,7 +766,6 @@ describe('Gemini Client (client.ts)', () => {
         .mockReturnValueOnce('Thought chunk 1')
         .mockReturnValue('Success');
 
-      // Second turn (retry): will succeed
       const secondTurnRun = (async function* () {
         yield { type: GeminiEventType.Content, value: 'Success' };
         yield {
@@ -802,29 +788,195 @@ describe('Gemini Client (client.ts)', () => {
       );
 
       const eventsPromise = fromAsync(stream);
-
-      // Advance time to trigger timeout
       await vi.advanceTimersByTimeAsync(30000);
-
       const events = await eventsPromise;
 
-      // Verify that InjectionService was nudged
-      expect(mockConfig.injectionService.setTimeoutNudge).toHaveBeenCalledWith([
-        { text: nudgeText },
-      ]);
-
-      // Verify that addHistory was called with partial text
+      // Verify addHistory was called with annotated partial text
       expect(addHistorySpy).toHaveBeenCalledWith({
         role: 'model',
-        parts: [{ text: 'Thought chunk 1' }],
+        parts: [
+          { text: '[INTERRUPTED — thinking timeout expired]\nThought chunk 1' },
+        ],
       });
 
-      // Verify second turn was run
+      // Verify second turn was run with a nudge request
       expect(mockTurnRunFn).toHaveBeenCalledTimes(2);
+      const secondCallRequest = mockTurnRunFn.mock.calls[1][1];
+      expect(secondCallRequest[0].text).toMatch(
+        /\[SYSTEM INTERNAL — TIMEOUT INTERRUPT\]/,
+      );
 
-      // Verify events contain content from both attempts if we didn't filter
-      expect(events.map((e) => e.value)).toContain('Thought chunk 1');
-      expect(events.map((e) => e.value)).toContain('Success');
+      expect(
+        events
+          .filter((e) => 'value' in e)
+          .map((e) => (e as { value: unknown }).value),
+      ).toContain('Thought chunk 1');
+      expect(
+        events
+          .filter((e) => 'value' in e)
+          .map((e) => (e as { value: unknown }).value),
+      ).toContain('Success');
+
+      vi.useRealTimers();
+    });
+
+    it('caps timeout retries after maximum attempts', async () => {
+      vi.useFakeTimers();
+      mockConfig.getThinkingTimeoutMs = vi.fn().mockReturnValue(30000);
+
+      client = new GeminiClient(mockConfig as unknown as AgentLoopContext);
+      await client.initialize();
+
+      mockGetResponseTextFn.mockReturnValue('partial');
+      mockTurnRunFn.mockImplementation((_, __, signal) =>
+        (async function* () {
+          while (true) {
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+            if (signal.aborted) {
+              yield { type: GeminiEventType.UserCancelled };
+              return;
+            }
+          }
+        })(),
+      );
+
+      const stream = client.sendMessageStream(
+        'user message',
+        new AbortController().signal,
+        'prompt-id',
+      );
+
+      const eventsPromise = fromAsync(stream);
+      await vi.advanceTimersByTimeAsync(90000);
+      const events = await eventsPromise;
+
+      // Initial + 2 retries = 3 calls, then error
+      expect(mockTurnRunFn).toHaveBeenCalledTimes(3);
+      expect(events.some((e) => e.type === GeminiEventType.Error)).toBe(true);
+
+      vi.useRealTimers();
+    });
+
+    it('truncates partial response exceeding max length', async () => {
+      vi.useFakeTimers();
+      mockConfig.getThinkingTimeoutMs = vi.fn().mockReturnValue(30000);
+
+      client = new GeminiClient(mockConfig as unknown as AgentLoopContext);
+      await client.initialize();
+
+      const longText = 'a'.repeat(3000);
+      const firstTurnRun = (async function* () {
+        while (true) {
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+          if (vi.mocked(mockTurnRunFn).mock.calls[0][2].aborted) {
+            yield { type: GeminiEventType.UserCancelled };
+            return;
+          }
+        }
+      })();
+
+      mockGetResponseTextFn.mockReturnValueOnce(longText).mockReturnValue('ok');
+
+      const secondTurnRun = (async function* () {
+        yield { type: GeminiEventType.Content, value: 'ok' };
+        yield {
+          type: GeminiEventType.Finished,
+          value: { turn: new Turn(client.getChat(), 'prompt-id') },
+        };
+      })();
+
+      mockTurnRunFn
+        .mockReturnValueOnce(firstTurnRun)
+        .mockReturnValueOnce(secondTurnRun);
+
+      const chat = client.getChat();
+      const addHistorySpy = vi.spyOn(chat, 'addHistory');
+
+      const stream = client.sendMessageStream(
+        'user message',
+        new AbortController().signal,
+        'prompt-id',
+      );
+
+      const eventsPromise = fromAsync(stream);
+      await vi.advanceTimersByTimeAsync(30000);
+      await eventsPromise;
+
+      const historyCall = addHistorySpy.mock.calls.find(
+        (call) =>
+          (call[0] as { role: string; parts: Array<{ text?: string }> })
+            .role === 'model' &&
+          (
+            call[0] as { role: string; parts: Array<{ text?: string }> }
+          ).parts[0]?.text?.includes('[INTERRUPTED'),
+      );
+      expect(historyCall).toBeDefined();
+      expect(
+        (
+          historyCall as unknown as Array<{
+            role: string;
+            parts: Array<{ text?: string }>;
+          }>
+        )[0].parts[0]?.text,
+      ).toContain('[truncated');
+
+      vi.useRealTimers();
+    });
+
+    it('discards partial response containing incomplete tool call', async () => {
+      vi.useFakeTimers();
+      mockConfig.getThinkingTimeoutMs = vi.fn().mockReturnValue(30000);
+
+      client = new GeminiClient(mockConfig as unknown as AgentLoopContext);
+      await client.initialize();
+
+      const firstTurnRun = (async function* () {
+        while (true) {
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+          if (vi.mocked(mockTurnRunFn).mock.calls[0][2].aborted) {
+            yield { type: GeminiEventType.UserCancelled };
+            return;
+          }
+        }
+      })();
+
+      mockGetResponseTextFn
+        .mockReturnValueOnce('{"functionCall": {"name": "test"}')
+        .mockReturnValue('ok');
+
+      const secondTurnRun = (async function* () {
+        yield { type: GeminiEventType.Content, value: 'ok' };
+        yield {
+          type: GeminiEventType.Finished,
+          value: { turn: new Turn(client.getChat(), 'prompt-id') },
+        };
+      })();
+
+      mockTurnRunFn
+        .mockReturnValueOnce(firstTurnRun)
+        .mockReturnValueOnce(secondTurnRun);
+
+      const chat = client.getChat();
+      const addHistorySpy = vi.spyOn(chat, 'addHistory');
+
+      const stream = client.sendMessageStream(
+        'user message',
+        new AbortController().signal,
+        'prompt-id',
+      );
+
+      const eventsPromise = fromAsync(stream);
+      await vi.advanceTimersByTimeAsync(30000);
+      await eventsPromise;
+
+      expect(addHistorySpy).toHaveBeenCalledWith({
+        role: 'model',
+        parts: [
+          {
+            text: '[INTERRUPTED — thinking timeout expired]\n[INTERRUPTED — response contained an incomplete tool call and was discarded]',
+          },
+        ],
+      });
 
       vi.useRealTimers();
     });
