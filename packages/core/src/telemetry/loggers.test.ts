@@ -1315,6 +1315,7 @@ describe('loggers', () => {
       getExperimentalAgentHistoryTruncationThreshold: () => 30,
       getExperimentalAgentHistoryRetainedMessages: () => 15,
       isExperimentalAgentHistorySummarizationEnabled: () => false,
+      getThinkingTimeoutMs: () => undefined,
     } as unknown as Config;
 
     (cfg2 as unknown as { config: Config; promptId: string }).config = cfg2;
